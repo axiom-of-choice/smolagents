@@ -1415,6 +1415,7 @@ class ToolCallingAgent(MultiStepAgent):
 
         # Process tool calls in parallel
         outputs = {}
+        errors: dict[str, AgentExecutionError] = {}
         if len(parallel_calls) == 1:
             # If there's only one call, process it directly
             tool_call = list(parallel_calls.values())[0]
@@ -1423,19 +1424,20 @@ class ToolCallingAgent(MultiStepAgent):
             yield tool_output
         else:
             # If multiple tool calls, process them in parallel
-            errors = []
+            # Keep the outputs of the calls that succeed even if others fail, so the model sees them
             with ThreadPoolExecutor(self.max_tool_threads) as executor:
-                futures = []
+                futures = {}
                 for tool_call in parallel_calls.values():
                     ctx = copy_context()
-                    futures.append(executor.submit(ctx.run, process_single_tool_call, tool_call))
+                    futures[executor.submit(ctx.run, process_single_tool_call, tool_call)] = tool_call.id
                 for future in as_completed(futures):
                     try:
                         tool_output = future.result()
-                        outputs[tool_output.id] = tool_output
-                        yield tool_output
-                    except AgentToolExecutionError as e:
-                        errors.append(e)
+                    except AgentExecutionError as e:
+                        errors[futures[future]] = e
+                        continue
+                    outputs[tool_output.id] = tool_output
+                    yield tool_output
 
         memory_step.tool_calls = [parallel_calls[k] for k in sorted(parallel_calls.keys())]
         memory_step.observations = memory_step.observations or ""
@@ -1445,8 +1447,10 @@ class ToolCallingAgent(MultiStepAgent):
             memory_step.observations.rstrip("\n") if memory_step.observations else memory_step.observations
         )
 
+        if len(errors) == 1:
+            raise next(iter(errors.values()))
         if errors:
-            error_messages = "\n".join(str(e) for e in errors)
+            error_messages = "\n".join(str(errors[k]) for k in sorted(errors.keys()))
             raise AgentToolExecutionError(error_messages, self.logger)
 
     def _substitute_state_variables(self, arguments: dict[str, str] | str) -> dict[str, Any] | str:

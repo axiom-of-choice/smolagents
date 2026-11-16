@@ -2626,3 +2626,85 @@ def test_tool_calling_agents_raises_agent_execution_error_when_tool_raises():
     agent = ToolCallingAgent(model=FakeToolCallModel(), tools=[_sample_tool])
     with pytest.raises(AgentExecutionError):
         agent.execute_tool_call(_sample_tool.name, "sample")
+
+
+@pytest.mark.parametrize(
+    "failing_arguments, expected_error",
+    [
+        ({"x": "boom"}, AgentToolExecutionError),  # the tool raises
+        ({"wrong_arg": "boom"}, AgentToolCallError),  # the arguments are invalid
+    ],
+)
+def test_tool_calling_agent_keeps_successful_parallel_tool_outputs_when_one_fails(failing_arguments, expected_error):
+    @tool
+    def ok_tool(x: str) -> str:
+        """Tool that succeeds
+        Args:
+            x: Input string
+        """
+        return f"ok {x}"
+
+    @tool
+    def failing_tool(x: str) -> str:
+        """Tool that fails
+        Args:
+            x: Input string
+        """
+        raise RuntimeError(x)
+
+    agent = ToolCallingAgent(model=FakeToolCallModel(), tools=[ok_tool, failing_tool])
+    chat_message = ChatMessage(
+        role=MessageRole.ASSISTANT,
+        content="",
+        tool_calls=[
+            ChatMessageToolCall(
+                id="call_0",
+                type="function",
+                function=ChatMessageToolCallFunction(name="ok_tool", arguments={"x": "a"}),
+            ),
+            ChatMessageToolCall(
+                id="call_1",
+                type="function",
+                function=ChatMessageToolCallFunction(name="failing_tool", arguments=failing_arguments),
+            ),
+        ],
+    )
+    memory_step = ActionStep(step_number=1, timing=Timing(start_time=0.0))
+
+    with pytest.raises(expected_error):
+        list(agent.process_tool_calls(chat_message, memory_step))
+
+    assert [tc.name for tc in memory_step.tool_calls] == ["ok_tool", "failing_tool"]
+    assert memory_step.observations == "ok a"
+
+
+def test_tool_calling_agent_reports_every_failed_parallel_tool_call():
+    @tool
+    def failing_tool(x: str) -> str:
+        """Tool that fails
+        Args:
+            x: Input string
+        """
+        raise RuntimeError(x)
+
+    agent = ToolCallingAgent(model=FakeToolCallModel(), tools=[failing_tool])
+    chat_message = ChatMessage(
+        role=MessageRole.ASSISTANT,
+        content="",
+        tool_calls=[
+            ChatMessageToolCall(
+                id=f"call_{i}",
+                type="function",
+                function=ChatMessageToolCallFunction(name="failing_tool", arguments={"x": f"error_{i}"}),
+            )
+            for i in range(2)
+        ],
+    )
+    memory_step = ActionStep(step_number=1, timing=Timing(start_time=0.0))
+
+    with pytest.raises(AgentToolExecutionError) as exc_info:
+        list(agent.process_tool_calls(chat_message, memory_step))
+
+    message = str(exc_info.value)
+    assert message.index("error_0") < message.index("error_1")
+    assert len(memory_step.tool_calls) == 2
